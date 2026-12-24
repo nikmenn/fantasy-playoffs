@@ -20,6 +20,7 @@ WHOLE_YARD_POINTS = False       # True: 49 passing yds = 1 pt, not 1.96
 SEASON = int(st.secrets.get("SEASON", 2026))
 TESTING = bool(st.secrets.get("TESTING", False))   # shows sim draft tools
 NFLVERSE = "https://github.com/nflverse/nflverse-data/releases/download/"
+REFRESH_SECONDS = 360               # how long ESPN game data is reused before asking again
 ESPN = "https://site.api.espn.com/apis/site/v2/sports/football/nfl/"
 
 
@@ -30,13 +31,23 @@ def get(path, **params):
     return r.json()
 
 
-@st.cache_data(ttl=60)
+@st.cache_data(ttl=REFRESH_SECONDS)
+def fetch_games(week, season):
+    events = get("scoreboard", seasontype=3, week=week, dates=season).get("events", [])
+    # if ESPN has no playoff schedule for this season yet, it can show the previous one
+    return [e for e in events if e.get("season", {}).get("year", season) == season]
+
+
 def games(week):
-    return get("scoreboard", seasontype=3, week=week, dates=SEASON).get("events", [])
+    return fetch_games(week, SEASON)
+
+
+def player_pool(week):
+    return fetch_pool(week, SEASON)
 
 
 @st.cache_data(ttl=3600)
-def player_pool(week):
+def fetch_pool(week, season):
     pool = {}
     for g in games(week):
         for c in g["competitions"][0]["competitors"]:
@@ -156,8 +167,12 @@ def breakdown(raw):
     return pts
 
 
-@st.cache_data(ttl=60)
 def week_stats(week):
+    return fetch_week_stats(week, SEASON)
+
+
+@st.cache_data(ttl=REFRESH_SECONDS)
+def fetch_week_stats(week, season):
     out = {}
     for g in games(week):
         if g["status"]["type"]["state"] != "pre":
@@ -491,6 +506,8 @@ def board():
         st.caption(f"Your roster: {filled(picks, me)}")
     if up and v == cur and (me == up or boss):
         rank, pool = ranking(), player_pool(week)
+        if not pool:
+            st.info(f"The {WEEKS[v][1]} matchups aren't set yet, so there are no players to draft. Check back once ESPN posts the games.")
         options = available(pool, picks, up, v, rank)
         st.markdown(f"**Drafting for {up}**")
         st.caption(filled(picks, up))
@@ -588,7 +605,16 @@ def board():
     if not table.empty:
         st.subheader("How every point was scored")
         st.download_button("Download scoring CSV", table.to_csv(index=False), "playoff_scoring.csv", "text/csv")
-        st.dataframe(table, hide_index=True)
+        teams = sorted(table["Fantasy team"].unique())
+        for tab, name in zip(st.tabs(["All"] + teams), [None] + teams):
+            with tab:
+                if name is None:
+                    st.dataframe(table, hide_index=True)
+                    continue
+                mine = table[table["Fantasy team"] == name].drop(columns="Fantasy team")
+                by_round = mine.groupby("Round", sort=False).Total.sum()
+                st.caption("  ·  ".join(f"{rnd}: {pts:.2f}" for rnd, pts in by_round.items()))
+                st.dataframe(mine, hide_index=True)
 
 
 @st.fragment(run_every=5)
